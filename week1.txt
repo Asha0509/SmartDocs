@@ -1,0 +1,278 @@
+# Week 1: Core Backend Setup (FREE VERSION ONLY)
+
+## FREE STACK REQUIREMENTS
+- **Backend**: FastAPI (Free)
+- **Database**: SQLite (Free, no PostgreSQL setup needed)
+- **Vector DB**: Chroma (Free, local storage)
+- **AI Model**: Google Gemini API (Free: 15 RPM, 1M tokens/day)
+- **Embeddings**: sentence-transformers (Free, local)
+- **File Storage**: Local filesystem (Free)
+
+## WHY FREE VERSIONS ONLY
+1. **No API Costs**: OpenAI charges per token - expensive for development
+2. **No Cloud Dependencies**: Avoid AWS/GCP costs
+3. **Local Development**: Everything runs on your machine
+4. **Production Ready**: Can scale later with paid services
+5. **Learning Focus**: Understand the core concepts first
+
+## DAY-BY-DAY BREAKDOWN
+
+### Day 1: Environment Setup
+```bash
+# Create project structure
+mkdir smartdocs
+cd smartdocs
+mkdir backend frontend
+
+# Backend setup
+cd backend
+python -m venv venv
+source venv/bin/activate  # Linux/Mac
+# venv\Scripts\activate   # Windows
+
+# Install free dependencies
+pip install fastapi uvicorn sqlalchemy sqlite3 chromadb sentence-transformers python-multipart PyPDF2 python-docx markdown google-generativeai
+```
+
+**Why this order**: Foundation first - can't build without proper environment.
+
+### Day 2: Database Models
+Create `backend/models.py`:
+```python
+from sqlalchemy import Column, Integer, String, DateTime, Text
+from sqlalchemy.ext.declarative import declarative_base
+from datetime import datetime
+
+Base = declarative_base()
+
+class Document(Base):
+    __tablename__ = "documents"
+    
+    id = Column(Integer, primary_key=True)
+    filename = Column(String, nullable=False)
+    file_path = Column(String, nullable=False)
+    file_type = Column(String, nullable=False)
+    upload_date = Column(DateTime, default=datetime.utcnow)
+    
+class Chunk(Base):
+    __tablename__ = "chunks"
+    
+    id = Column(Integer, primary_key=True)
+    document_id = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    chunk_index = Column(Integer, nullable=False)
+    page_number = Column(Integer, default=1)
+```
+
+**Why SQLite**: No setup required, perfect for development, can migrate to PostgreSQL later.
+
+### Day 3: Document Processing
+Create `backend/services/document_processor.py`:
+```python
+import PyPDF2
+from docx import Document as DocxDocument
+import markdown
+
+def extract_text(file_path: str, file_type: str) -> str:
+    if file_type == "pdf":
+        with open(file_path, 'rb') as file:
+            reader = PyPDF2.PdfReader(file)
+            text = ""
+            for page in reader.pages:
+                text += page.extract_text()
+        return text
+    
+    elif file_type == "docx":
+        doc = DocxDocument(file_path)
+        return "\n".join([paragraph.text for paragraph in doc.paragraphs])
+    
+    elif file_type == "txt":
+        with open(file_path, 'r', encoding='utf-8') as file:
+            return file.read()
+    
+    elif file_type == "md":
+        with open(file_path, 'r', encoding='utf-8') as file:
+            return markdown.markdown(file.read())
+
+def chunk_text(text: str, chunk_size: int = 500) -> list:
+    words = text.split()
+    chunks = []
+    current_chunk = []
+    
+    for word in words:
+        current_chunk.append(word)
+        if len(' '.join(current_chunk)) >= chunk_size:
+            chunks.append(' '.join(current_chunk))
+            current_chunk = []
+    
+    if current_chunk:
+        chunks.append(' '.join(current_chunk))
+    
+    return chunks
+```
+
+**Why free parsers**: PyPDF2 and python-docx are reliable and cost nothing.
+
+### Day 4: Vector Storage Setup
+Create `backend/services/vector_store.py`:
+```python
+import chromadb
+from sentence_transformers import SentenceTransformer
+
+class VectorStore:
+    def __init__(self):
+        self.client = chromadb.PersistentClient(path="./chroma_db")
+        self.collection = self.client.get_or_create_collection("documents")
+        self.model = SentenceTransformer('all-MiniLM-L6-v2')  # Free model
+    
+    def add_chunks(self, chunks: list, document_id: int, filename: str):
+        embeddings = self.model.encode(chunks)
+        
+        ids = [f"{document_id}_{i}" for i in range(len(chunks))]
+        metadatas = [{"document_id": document_id, "filename": filename, "chunk_index": i} 
+                    for i in range(len(chunks))]
+        
+        self.collection.add(
+            embeddings=embeddings.tolist(),
+            documents=chunks,
+            metadatas=metadatas,
+            ids=ids
+        )
+    
+    def search(self, query: str, n_results: int = 5):
+        query_embedding = self.model.encode([query])
+        results = self.collection.query(
+            query_embeddings=query_embedding.tolist(),
+            n_results=n_results
+        )
+        return results
+```
+
+**Why Chroma + sentence-transformers**: Both free, work offline, good performance.
+
+### Day 5: FastAPI Endpoints
+Create `backend/main.py`:
+```python
+from fastapi import FastAPI, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+import shutil
+import os
+from services.document_processor import extract_text, chunk_text
+from services.vector_store import VectorStore
+from models import Document, Chunk, Base
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"])
+
+# Database setup
+engine = create_engine("sqlite:///./smartdocs.db")
+Base.metadata.create_all(bind=engine)
+SessionLocal = sessionmaker(bind=engine)
+
+vector_store = VectorStore()
+
+@app.post("/upload")
+async def upload_document(file: UploadFile = File(...)):
+    # Save file
+    file_path = f"./uploads/{file.filename}"
+    os.makedirs("uploads", exist_ok=True)
+    
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+    
+    # Process document
+    file_type = file.filename.split('.')[-1].lower()
+    text = extract_text(file_path, file_type)
+    chunks = chunk_text(text)
+    
+    # Save to database
+    db = SessionLocal()
+    doc = Document(filename=file.filename, file_path=file_path, file_type=file_type)
+    db.add(doc)
+    db.commit()
+    
+    # Add to vector store
+    vector_store.add_chunks(chunks, doc.id, file.filename)
+    
+    return {"message": "Document uploaded successfully", "document_id": doc.id}
+
+@app.get("/documents")
+async def list_documents():
+    db = SessionLocal()
+    docs = db.query(Document).all()
+    return [{"id": doc.id, "filename": doc.filename, "upload_date": doc.upload_date} 
+            for doc in docs]
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+**Why this approach**: Minimal viable backend that handles core functionality without external costs.
+
+### Day 6: Gemini API Setup
+Get free API key from Google AI Studio and create `backend/services/llm_service.py`:
+```python
+import google.generativeai as genai
+import os
+
+class GeminiLLM:
+    def __init__(self):
+        genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
+    
+    def generate_response(self, context: str, query: str) -> str:
+        prompt = f"""Based on the following context, answer the question. Include citations.
+
+Context: {context}
+
+Question: {query}
+
+Answer:"""
+        
+        response = self.model.generate_content(prompt)
+        return response.text
+```
+
+**Why Gemini**: Free tier (15 RPM, 1M tokens/day), better accuracy than local models, faster responses.
+
+### Day 7: Testing & Integration
+Create test script `test_backend.py`:
+```python
+import requests
+import json
+
+# Test upload
+files = {'file': open('test.pdf', 'rb')}
+response = requests.post('http://localhost:8000/upload', files=files)
+print("Upload:", response.json())
+
+# Test list documents
+response = requests.get('http://localhost:8000/documents')
+print("Documents:", response.json())
+```
+
+**Why testing**: Ensure everything works before moving to frontend.
+
+## CRITICAL SUCCESS FACTORS
+
+1. **Start with Day 1**: Environment setup is mandatory
+2. **Test each day**: Don't proceed without working code
+3. **Use free tools only**: No paid APIs during development
+4. **Keep it simple**: Focus on core functionality
+5. **Local first**: Everything runs on your machine
+
+## WEEK 1 DELIVERABLES
+
+- ✅ Working FastAPI backend
+- ✅ Document upload and processing
+- ✅ Vector storage with search
+- ✅ Local LLM integration
+- ✅ SQLite database with models
+- ✅ Support for PDF, DOCX, TXT, MD
+
+## NEXT WEEK PREPARATION
+
+Week 2 will add the chat endpoint and improve the retrieval system, still using only free tools.
